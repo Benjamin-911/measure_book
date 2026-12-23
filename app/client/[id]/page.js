@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
 import { FIELD_GROUPS } from '@/lib/fields';
+import TryOnSection from '@/components/TryOnSection';
 
 const UNIT_LABEL = { in: '"', cm: ' cm' };
 
@@ -259,6 +260,10 @@ export default function ClientProfile() {
           </div>
         )}
       </div>
+
+      {!editing && (
+        <TryOnSection key={id} clientId={id} clientName={client.name} />
+      )}
 
       {!editing && (
         <div className="delete-zone">
