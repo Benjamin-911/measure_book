@@ -7,6 +7,9 @@ import { prepareImageFile } from '@/lib/image';
 const API_BASE = '/api/tryons';
 const POLL_INTERVAL_MS = 2500;
 const MAX_POLL_DELAY_MS = 15000;
+const POLL_REQUEST_TIMEOUT_MS = 20000;
+const MAX_POLL_FAILURES = 5;
+const POLL_GIVE_UP_MS = 3 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 50000;
 const MAX_TITLE_LENGTH = 120;
 
@@ -62,7 +65,7 @@ async function getAccessToken() {
  * fetch wrapper for our try-on API routes. Adds the Supabase bearer token,
  * disables caching, parses JSON errors and puts a ceiling on each request.
  */
-async function apiRequest(path, { signal, ...options } = {}) {
+async function apiRequest(path, { signal, timeoutMs = REQUEST_TIMEOUT_MS, ...options } = {}) {
   const token = await getAccessToken();
 
   const controller = new AbortController();
@@ -75,7 +78,7 @@ async function apiRequest(path, { signal, ...options } = {}) {
   const timeoutId = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, REQUEST_TIMEOUT_MS);
+  }, timeoutMs);
 
   let res;
   try {
@@ -314,15 +317,33 @@ export default function TryOnSection({ clientId, clientName = 'this client' }) {
   useEffect(() => {
     if (!pendingKey || pollBlocked) return undefined;
     const ids = pendingKey.split(',');
+    const startedAt = Date.now();
     let cancelled = false;
     let timer = null;
     let currentController = null;
+    let consecutiveFailures = 0;
     const failures = pollFailuresRef.current;
     for (const key of Array.from(failures.keys())) {
       if (!ids.includes(key)) failures.delete(key);
     }
 
+    // Leave the pending row in the list. Clearing the active id unlocks the form
+    // so the user can start another preview or check this one later.
+    function stopPolling(message) {
+      if (cancelled) return;
+      setPollNotice('');
+      setPollError(message);
+      setPollBlocked(true);
+      setActiveId(null);
+      setStage('idle');
+    }
+
     async function pollPending() {
+      if (Date.now() - startedAt >= POLL_GIVE_UP_MS) {
+        stopPolling('We stopped checking this preview. It is still saved — use Refresh to check it later.');
+        return;
+      }
+
       let delay = POLL_INTERVAL_MS;
       let sawFailure = false;
       let sawResponse = false;
@@ -332,7 +353,10 @@ export default function TryOnSection({ clientId, clientName = 'this client' }) {
         const controller = new AbortController();
         currentController = controller;
         try {
-          const data = await apiRequest(`${API_BASE}/${id}`, { signal: controller.signal });
+          const data = await apiRequest(`${API_BASE}/${id}`, {
+            signal: controller.signal,
+            timeoutMs: POLL_REQUEST_TIMEOUT_MS,
+          });
           if (cancelled) return;
           sawResponse = true;
           failures.delete(id);
@@ -354,9 +378,8 @@ export default function TryOnSection({ clientId, clientName = 'this client' }) {
         } catch (err) {
           if (cancelled) return;
           if (err?.name === 'AbortError') return;
-          if (err?.status === 401) {
-            setPollError(err.message || 'Your session has expired. Please log in again.');
-            setPollBlocked(true);
+          if (err?.status === 401 || err?.code === 'UNAUTHORIZED') {
+            stopPolling('Your session has expired. Please log in again.');
             return;
           }
           if (err?.status === 404 || err?.code === 'TRYON_NOT_FOUND') {
@@ -365,8 +388,7 @@ export default function TryOnSection({ clientId, clientName = 'this client' }) {
             continue;
           }
           if (err?.code === 'TRYON_NOT_CONFIGURED') {
-            setPollError(err.message || 'Previews are not set up on this server yet.');
-            setPollBlocked(true);
+            stopPolling(err.message || 'Previews are not set up on this server yet.');
             return;
           }
           sawFailure = true;
@@ -382,6 +404,12 @@ export default function TryOnSection({ clientId, clientName = 'this client' }) {
       }
 
       if (cancelled) return;
+      if (sawFailure) consecutiveFailures += 1;
+      else if (sawResponse) consecutiveFailures = 0;
+      if (consecutiveFailures >= MAX_POLL_FAILURES) {
+        stopPolling('We stopped checking this preview. It is still saved — use Refresh to check it later.');
+        return;
+      }
       if (sawFailure) setPollNotice('Connection is slow — still checking your preview…');
       else if (sawResponse) setPollNotice('');
       timer = setTimeout(pollPending, delay);

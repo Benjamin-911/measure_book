@@ -880,16 +880,18 @@ a {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   min-height: 16px;
   margin-bottom: 5px;
 }
 
 .tryon-field-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: min-content;
+  overflow: visible;
+  text-overflow: unset;
+  white-space: normal;
+  line-height: 1.25;
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.05em;
