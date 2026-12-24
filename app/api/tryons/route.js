@@ -13,8 +13,10 @@ import {
   clothsyErrorResponse,
   serializeTryon,
   signedUrlsByPath,
+  postgresErrorText,
   UUID_RE,
 } from '@/lib/api';
+import { createAdminClient } from '@/lib/supabase-admin';
 import { createTryon, isMockMode, ClothsyError } from '@/lib/clothsy';
 
 export const dynamic = 'force-dynamic';
@@ -69,7 +71,8 @@ export async function GET(request) {
 // ---------------------------------------------------------------------------
 export async function POST(request) {
   try {
-    const { supabase, user } = await requireUser(request);
+    const { user } = await requireUser(request);
+    const admin = createAdminClient();
 
     let body;
     try {
@@ -100,23 +103,30 @@ export async function POST(request) {
       throw new ApiError(400, 'CONSENT_REQUIRED', 'Confirm the person in the photo is an adult who agreed to this preview.');
     }
 
-    // RLS makes another user's client invisible here.
-    const { data: client, error: clientErr } = await supabase
+    // Service role bypasses RLS, so ownership is checked here. Another user's
+    // client id returns the same 404 as a missing client.
+    const { data: client, error: clientErr } = await admin
       .from('clients')
-      .select('id')
+      .select('id, user_id')
       .eq('id', clientId)
+      .eq('user_id', user.id)
       .maybeSingle();
     if (clientErr) throw new Error(`client lookup failed: ${clientErr.message}`);
-    if (!client) throw new ApiError(404, 'CLIENT_NOT_FOUND', 'Client not found.');
+    if (!client || client.user_id !== user.id) {
+      throw new ApiError(404, 'CLIENT_NOT_FOUND', 'Client not found.');
+    }
 
     // Insert first. The database enforces the per-account limit (15) and the
     // all-accounts limit (70) in a BEFORE INSERT trigger, counting every
-    // non-mock row regardless of status. The row id becomes the Idempotency-Key.
-    const { data: inserted, error: insertErr } = await supabase
+    // non-mock row regardless of status. The trigger counts by NEW.user_id,
+    // not auth.uid(), so it still applies to this service-role insert.
+    // is_mock is set only here, from the server env. The request body cannot set it.
+    // The row id becomes the Idempotency-Key.
+    const { data: inserted, error: insertErr } = await admin
       .from('tryons')
       .insert({
         user_id: user.id,
-        client_id: clientId,
+        client_id: client.id,
         title,
         status: 'pending',
         is_mock: isMockMode(),
@@ -124,8 +134,8 @@ export async function POST(request) {
       .select()
       .single();
 
-    if (insertErr || !inserted) {
-      const message = String(insertErr?.message || '');
+    if (insertErr || !inserted || inserted.user_id !== user.id) {
+      const message = postgresErrorText(insertErr);
       if (message.includes('TRYON_LIMIT_REACHED')) {
         throw new ApiError(429, 'TRYON_LIMIT_REACHED', 'This account has reached its preview limit.');
       }
@@ -156,7 +166,7 @@ export async function POST(request) {
         console.error(`[api/tryons POST] create failed unexpectedly: ${err?.message || String(err)}`);
       }
 
-      const { error: failErr } = await supabase
+      const { error: failErr } = await admin
         .from('tryons')
         .update({
           status: 'failed',
@@ -164,7 +174,8 @@ export async function POST(request) {
           error_message: mapped.body.error,
           updated_at: new Date().toISOString(),
         })
-        .eq('id', rowId);
+        .eq('id', rowId)
+        .eq('user_id', user.id);
       if (failErr) {
         console.error(`[api/tryons POST] could not mark row ${rowId} failed: ${failErr.message}`);
       }
@@ -173,7 +184,7 @@ export async function POST(request) {
     }
 
     const nowIso = new Date().toISOString();
-    const { data: updated, error: updateErr } = await supabase
+    const { data: updated, error: updateErr } = await admin
       .from('tryons')
       .update({
         clothsy_id: created.id,
@@ -181,11 +192,12 @@ export async function POST(request) {
         updated_at: nowIso,
       })
       .eq('id', rowId)
+      .eq('user_id', user.id)
       .select()
       .single();
 
-    if (updateErr || !updated) {
-      throw new Error(`could not record Clothsy id for row ${rowId}: ${updateErr?.message || 'no row returned'}`);
+    if (updateErr || !updated || updated.user_id !== user.id) {
+      throw new Error(`could not record Clothsy id for row ${rowId}: ${postgresErrorText(updateErr) || 'no row returned'}`);
     }
 
     return json(

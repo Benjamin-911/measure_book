@@ -36,28 +36,12 @@ create policy "Users can view own tryons"
   on public.tryons for select
   using (auth.uid() = user_id);
 
+-- Insert and update are not granted to the browser. The API writes with the
+-- service role after checking ownership. A policy here would also allow the
+-- logged-in user to write directly with the anon key.
 drop policy if exists "Users can create tryons for own clients" on public.tryons;
-create policy "Users can create tryons for own clients"
-  on public.tryons for insert
-  with check (
-    auth.uid() = user_id
-    and exists (
-      select 1 from public.clients c
-      where c.id = client_id and c.user_id = auth.uid()
-    )
-  );
-
 drop policy if exists "Users can update own tryons" on public.tryons;
-create policy "Users can update own tryons"
-  on public.tryons for update
-  using (auth.uid() = user_id)
-  with check (
-    auth.uid() = user_id
-    and exists (
-      select 1 from public.clients c
-      where c.id = client_id and c.user_id = auth.uid()
-    )
-  );
+drop policy if exists "Users can delete own tryons" on public.tryons;
 
 -- Delete policy intentionally omitted in v1 (delete feature comes later).
 
@@ -68,6 +52,8 @@ create policy "Users can update own tryons"
 -- credit refund. A row only stops counting when it is deleted (for example
 -- by deleting its client, which cascades).
 -- Adjust max_per_account / max_total below to change the limits.
+-- Does not use auth.uid() or the session role. Server writes run as the
+-- service role, where auth.uid() is null. The per-account count is NEW.user_id.
 create or replace function public.enforce_tryon_limits()
 returns trigger
 language plpgsql
@@ -122,6 +108,8 @@ create trigger tryons_enforce_limits
 -- A row can be updated only while status = 'pending'. Once success or
 -- failed, no update is accepted (so nobody can flip a status to free a
 -- limit slot). Identity columns cannot be changed even while pending.
+-- Does not use auth.uid() or the session role; it compares OLD and NEW only,
+-- so a service-role update is held to the same rules.
 create or replace function public.guard_tryon_update()
 returns trigger
 language plpgsql
@@ -158,6 +146,8 @@ values ('tryon-results', 'tryon-results', false, 10485760,
 on conflict (id) do nothing;
 
 -- Objects are stored at: {user_id}/{client_id}/{tryon_id}
+-- Authenticated users can read their own objects (signed URLs). They cannot
+-- insert or overwrite them; the API uploads with the service role.
 drop policy if exists "Users can read own tryon results" on storage.objects;
 create policy "Users can read own tryon results"
   on storage.objects for select
@@ -165,18 +155,9 @@ create policy "Users can read own tryon results"
          and (storage.foldername(name))[1] = auth.uid()::text);
 
 drop policy if exists "Users can upload own tryon results" on storage.objects;
-create policy "Users can upload own tryon results"
-  on storage.objects for insert
-  with check (bucket_id = 'tryon-results'
-              and (storage.foldername(name))[1] = auth.uid()::text);
-
 drop policy if exists "Users can update own tryon results" on storage.objects;
-create policy "Users can update own tryon results"
-  on storage.objects for update
-  using (bucket_id = 'tryon-results'
-         and (storage.foldername(name))[1] = auth.uid()::text)
-  with check (bucket_id = 'tryon-results'
-              and (storage.foldername(name))[1] = auth.uid()::text);
 
--- Data API access (RLS still decides which rows each user sees)
-grant select, insert, update on public.tryons to authenticated;
+-- Data API: read own rows only. Do not grant insert/update/delete to the
+-- browser roles. Do not revoke service_role; the API writes with that key.
+revoke all on table public.tryons from public, anon, authenticated;
+grant select on table public.tryons to authenticated;

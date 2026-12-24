@@ -18,9 +18,11 @@ import {
   serializeTryon,
   sanitizeMessage,
   signedUrlFor,
+  postgresErrorText,
   TRYON_BUCKET,
   UUID_RE,
 } from '@/lib/api';
+import { createAdminClient } from '@/lib/supabase-admin';
 import { getTryon, downloadResult, ClothsyError } from '@/lib/clothsy';
 
 export const dynamic = 'force-dynamic';
@@ -48,7 +50,12 @@ export async function GET(request, { params }) {
 }
 
 async function handleGet(request, params) {
-  const { supabase } = await requireUser(request);
+  const { supabase, user } = await requireUser(request);
+  let adminClient = null;
+  function getAdmin() {
+    if (!adminClient) adminClient = createAdminClient();
+    return adminClient;
+  }
 
   const resolved = await params;
   const id = String(resolved?.id ?? '').trim();
@@ -63,7 +70,7 @@ async function handleGet(request, params) {
     .eq('id', id)
     .maybeSingle();
   if (fetchErr) throw new Error(`preview lookup failed: ${fetchErr.message}`);
-  if (!row) throw new ApiError(404, 'TRYON_NOT_FOUND', 'Preview not found.');
+  if (!row || row.user_id !== user.id) throw new ApiError(404, 'TRYON_NOT_FOUND', 'Preview not found.');
 
   // Already finished: just return it with a fresh signed URL.
   if (row.status === 'success' || row.status === 'failed') {
@@ -74,7 +81,7 @@ async function handleGet(request, params) {
   if (!row.clothsy_id) {
     const age = Date.now() - new Date(row.created_at).getTime();
     if (age > STALE_PENDING_MS) {
-      const failed = await finishRow(supabase, row, {
+      const failed = await finishRow(getAdmin(), user.id, row, {
         status: 'failed',
         error_code: 'TRYON_UNAVAILABLE',
         error_message: 'The preview did not start. Please try again.',
@@ -91,7 +98,7 @@ async function handleGet(request, params) {
   } catch (err) {
     if (err instanceof ClothsyError) {
       if (err.code === 'NOT_FOUND') {
-        const failed = await finishRow(supabase, row, {
+        const failed = await finishRow(getAdmin(), user.id, row, {
           status: 'failed',
           error_code: 'TRYON_UNAVAILABLE',
           error_message: 'This preview is no longer available at the try-on service. Please try again.',
@@ -124,7 +131,7 @@ async function handleGet(request, params) {
   }
 
   if (remote.status === 'failed') {
-    const failed = await finishRow(supabase, row, {
+    const failed = await finishRow(getAdmin(), user.id, row, {
       status: 'failed',
       error_code: 'TRYON_FAILED',
       error_message: sanitizeMessage(remote.message) || 'The preview could not be created. Please try again.',
@@ -134,6 +141,9 @@ async function handleGet(request, params) {
 
   // remote.status === 'success': download the exact bytes, then store them.
   const resultPath = `${row.user_id}/${row.client_id}/${row.id}`;
+  if (row.user_id !== user.id || !resultPath.startsWith(`${user.id}/`)) {
+    throw new ApiError(404, 'TRYON_NOT_FOUND', 'Preview not found.');
+  }
   const startedAtMs = new Date(row.started_at || row.created_at).getTime();
   const rowAgeMs = Date.now() - startedAtMs;
 
@@ -144,7 +154,7 @@ async function handleGet(request, params) {
     console.error(`[api/tryons/[id]] result download failed for row ${row.id}: ${err?.code || err?.message || String(err)}`);
     if (rowAgeMs > RESULT_EXPIRY_MS) {
       // The 24-hour result link is gone; this row can never complete.
-      const failed = await finishRow(supabase, row, {
+      const failed = await finishRow(getAdmin(), user.id, row, {
         status: 'failed',
         error_code: 'TRYON_UNAVAILABLE',
         error_message: 'The preview took too long and is no longer available. Please try again.',
@@ -155,7 +165,7 @@ async function handleGet(request, params) {
     return respondWithRow(supabase, row);
   }
 
-  const { error: uploadErr } = await supabase.storage
+  const { error: uploadErr } = await getAdmin().storage
     .from(TRYON_BUCKET)
     .upload(resultPath, downloaded.bytes, {
       contentType: downloaded.contentType,
@@ -169,7 +179,7 @@ async function handleGet(request, params) {
   }
 
   const durationMs = Math.max(0, Math.round(Date.now() - startedAtMs));
-  const finished = await finishRow(supabase, row, {
+  const finished = await finishRow(getAdmin(), user.id, row, {
     status: 'success',
     result_path: resultPath,
     duration_ms: durationMs,
@@ -207,19 +217,31 @@ async function respondWithRow(supabase, row, extra = {}) {
  * concurrent poll that lost the race gets TRYON_ALREADY_FINISHED and reloads
  * the finished row instead.
  */
-async function finishRow(supabase, row, patch) {
-  const { data, error } = await supabase
+async function finishRow(admin, userId, row, patch) {
+  if (row.user_id !== userId) return null;
+  const { data, error } = await admin
     .from('tryons')
     .update({ ...patch, updated_at: new Date().toISOString() })
     .eq('id', row.id)
+    .eq('user_id', userId)
     .select()
     .maybeSingle();
 
-  if (!error && data) return data;
+  if (!error && data?.user_id === userId) return data;
 
-  const message = String(error?.message || '');
+  const message = postgresErrorText(error);
   if (message.includes('TRYON_ALREADY_FINISHED')) {
-    return reloadRow(supabase, row.id);
+    const { data: current, error: reloadErr } = await admin
+      .from('tryons')
+      .select('*')
+      .eq('id', row.id)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (reloadErr || current?.user_id !== userId) {
+      console.error(`[api/tryons/[id]] reload after finish failed for row ${row.id}: ${postgresErrorText(reloadErr) || 'no row returned'}`);
+      return null;
+    }
+    return current;
   }
 
   console.error(`[api/tryons/[id]] could not update row ${row.id}: ${message || 'no row returned'}`);
