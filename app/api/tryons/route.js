@@ -18,6 +18,7 @@ import {
 } from '@/lib/api';
 import { createAdminClient } from '@/lib/supabase-admin';
 import { createTryon, isMockMode, ClothsyError } from '@/lib/clothsy';
+import { uploadOwnedByUser } from '@/lib/uploadCheck';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -114,6 +115,25 @@ export async function POST(request) {
     if (clientErr) throw new Error(`client lookup failed: ${clientErr.message}`);
     if (!client || client.user_id !== user.id) {
       throw new ApiError(404, 'CLIENT_NOT_FOUND', 'Client not found.');
+    }
+    if (personImageId === garmentImageId) {
+      throw new ApiError(400, 'INVALID_IMAGE_ID', 'An uploaded photo has expired. Please choose the photos again.');
+    }
+
+    const { data: uploads, error: uploadErr } = await admin
+      .from('tryon_uploads')
+      .select('image_id, user_id, client_id, expires_at')
+      .eq('user_id', user.id)
+      .in('image_id', [personImageId, garmentImageId]);
+    if (uploadErr) throw new Error(`upload lookup failed: ${uploadErr.message}`);
+
+    const ownedIds = new Set(
+      (uploads || [])
+        .filter((row) => uploadOwnedByUser(row, user.id, client.id))
+        .map((row) => row.image_id)
+    );
+    if (!ownedIds.has(personImageId) || !ownedIds.has(garmentImageId)) {
+      throw new ApiError(400, 'INVALID_IMAGE_ID', 'An uploaded photo has expired. Please choose the photos again.');
     }
 
     // Insert first. The database enforces the per-account limit (15) and the

@@ -131,8 +131,9 @@ async function apiRequest(path, { signal, timeoutMs = REQUEST_TIMEOUT_MS, ...opt
   return payload ?? {};
 }
 
-async function uploadPhoto(kind, blob) {
+async function uploadPhoto(kind, blob, clientId) {
   const form = new FormData();
+  form.append('clientId', clientId);
   form.append('file', blob, `${kind === 'person' ? 'person' : 'garment'}.jpg`);
   return apiRequest(`${API_BASE}/upload`, { method: 'POST', body: form });
 }
@@ -528,8 +529,8 @@ export default function TryOnSection({ clientId, clientName = 'this client' }) {
     try {
       // Two separate upload requests, one for each photo.
       const [personUpload, garmentUpload] = await Promise.all([
-        uploadPhoto('person', person.blob),
-        uploadPhoto('garment', garment.blob),
+        uploadPhoto('person', person.blob, clientId),
+        uploadPhoto('garment', garment.blob, clientId),
       ]);
       if (!personUpload?.imageId || !garmentUpload?.imageId) {
         throw new ApiClientError('The photo upload returned an unexpected response. Please try again.');
